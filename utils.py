@@ -95,7 +95,13 @@ def save_checkpoint(state, is_best, save):
 
 
 def save(model, model_path):
-  torch.save(model.state_dict(), model_path)
+  try:
+      os.makedirs(os.path.dirname(model_path), exist_ok=True)
+      torch.save(model.state_dict(), model_path)
+      print(f"Model saved successfully to {model_path}")
+  except Exception as e:
+      print(f"Failed to save model: {str(e)}")
+      raise
 
 
 def load(model, model_path):

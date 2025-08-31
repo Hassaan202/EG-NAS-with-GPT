@@ -42,7 +42,7 @@ parser.add_argument('--resume', type=str, default=None, help='which architecture
 parser.add_argument('--grad_clip', type=float, default=5, help='gradient clipping')
 args = parser.parse_args()
 
-args.save = 'eval-search-{}-{}'.format(args.save, time.strftime("%Y%m%d-%H%M%S"))
+args.save = os.path.join("eval_results1", f"eval-search-{args.save}-{time.strftime('%Y%m%d-%H%M%S')}")
 utils.create_exp_dir(args.save, scripts_to_save=glob.glob('*.py'))
 
 log_format = '%(asctime)s %(message)s'
@@ -56,6 +56,8 @@ CIFAR_CLASSES = 10
 
 if args.set=='cifar100':
     CIFAR_CLASSES = 100
+
+
 def main():
   if not torch.cuda.is_available():
     logging.info('no gpu device available')
@@ -71,13 +73,11 @@ def main():
   logging.info("args = %s", args)
 
   genotype = eval("genotypes.%s" % args.arch)
+
   logging.info(genotype)
   model = Network(args.init_channels, CIFAR_CLASSES, args.layers, args.auxiliary, genotype)
 
   model = model.cuda()
-
-
-
 
   logging.info("param size = %fMB", utils.count_parameters_in_MB(model))
 
@@ -91,6 +91,7 @@ def main():
       )
   best_acc = 0.0
   start_epoch=0
+
   # if args.resume:
   #   checkpoint=torch.load(args.resume)
   #   model.load_state_dict(checkpoint['state_dict'])
@@ -98,6 +99,7 @@ def main():
   #   start_epoch=checkpoint['epoch']
   #   best_acc=checkpoint['best_acc']
   # model.load_state_dict(torch.load(args.resume))
+
 
   train_transform, valid_transform = utils._data_transforms_cifar10(args)
   if args.set=='cifar100':
@@ -116,11 +118,13 @@ def main():
   scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, float(args.epochs))
 
   for epoch in range(start_epoch,args.epochs):
-    scheduler.step()
-    logging.info('epoch %d lr %e', epoch, scheduler.get_lr()[0])
+    logging.info('epoch %d lr %e', epoch, scheduler.get_last_lr()[0])
     model.drop_path_prob = args.drop_path_prob * epoch / args.epochs
 
     train_acc, train_obj = train(train_queue, model, criterion, optimizer)
+
+    scheduler.step()
+    
     logging.info('train_acc %f', train_acc)
     if epoch % 2 ==0:
       valid_acc, valid_obj = infer(valid_queue, model, criterion)
@@ -130,19 +134,56 @@ def main():
           utils.save(model, os.path.join(args.save, 'best_weights.pt'))
       logging.info('valid_acc %f, best_acc %f', valid_acc, best_acc)
 
+      print(f"MAIN: About to call save_checkpoint for epoch {epoch}") 
+      
       save_checkpoint({
         'epoch': epoch + 1,
         'state_dict': model.state_dict(),
         'best_acc': best_acc,
         'optimizer': optimizer.state_dict(),
       }, is_best, filename=args.save)
-    # utils.save(model, os.path.join(args.save, 'weights.pt'))
+
+      print(f"MAIN: save_checkpoint returned for epoch {epoch}")
+    
+    utils.save(model, os.path.join(args.save, 'weights.pt'))
+    
+    with open("epochs.txt", "w") as f:
+       f.write(str(epoch))
+
+    torch.save({
+      'epoch': epoch + 1,
+      'state_dict': model.state_dict(),
+      'best_acc': best_acc,
+      'optimizer': optimizer.state_dict(),
+    }, "checkpoints.pth.tar")
+
+
 def save_checkpoint(state, is_best, filename):
-    if not os.path.isdir(filename):
-        os.makedirs(filename)
-    torch.save(state, os.path.join(filename,'checkpoints.pth.tar'))
-    if is_best:
-        shutil.copyfile(os.path.join(filename,'checkpoints.pth.tar'),os.path.join(filename,'res18_best.pth.tar'))
+  print(f"CHECKPOINT: Called for filename={filename}, is_best={is_best}")  # Add this
+  
+  if not os.path.isdir(filename):
+      os.makedirs(filename)
+  
+  checkpoint_path = os.path.join(filename, 'checkpoints.pth.tar')
+  print(f"CHECKPOINT: Saving to {checkpoint_path}")  # Add this
+  
+  try:
+      torch.save(state, checkpoint_path)
+      print(f"CHECKPOINT: torch.save completed")  # Add this
+      
+      # Verify file was actually created
+      if os.path.exists(checkpoint_path):
+          size = os.path.getsize(checkpoint_path)
+          print(f"CHECKPOINT: File created, size={size} bytes")  # Add this
+      else:
+          print(f"CHECKPOINT: ERROR - File not found after save!")  # Add this
+          
+  except Exception as e:
+      print(f"CHECKPOINT: ERROR during save: {e}")  # Add this
+  
+  if is_best:
+      print(f"CHECKPOINT: Copying best model")  # Add this
+      shutil.copyfile(os.path.join(filename,'checkpoints.pth.tar'),os.path.join(filename,'res18_best.pth.tar'))
 
 def train(train_queue, model, criterion, optimizer):
   objs = utils.AvgrageMeter()
@@ -161,7 +202,7 @@ def train(train_queue, model, criterion, optimizer):
       loss_aux = criterion(logits_aux, target)
       loss += args.auxiliary_weight*loss_aux
     loss.backward()
-    nn.utils.clip_grad_norm(model.parameters(), args.grad_clip)
+    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
     optimizer.step()
 
     prec1, prec5 = utils.accuracy(logits, target, topk=(1, 5))
@@ -182,21 +223,22 @@ def infer(valid_queue, model, criterion):
   top5 = utils.AvgrageMeter()
   model.eval()
 
-  for step, (input, target) in enumerate(valid_queue):
-    input = Variable(input, volatile=True).cuda()
-    target = Variable(target, volatile=True).cuda()
+  with torch.no_grad():
+    for step, (input, target) in enumerate(valid_queue):
+      input = Variable(input).cuda()
+      target = Variable(target).cuda()
 
-    logits, _ = model(input)
-    loss = criterion(logits, target)
+      logits, _ = model(input)
+      loss = criterion(logits, target)
 
-    prec1, prec5 = utils.accuracy(logits, target, topk=(1, 5))
-    n = input.size(0)
-    objs.update(loss.item(), n)
-    top1.update(prec1.item(), n)
-    top5.update(prec5.item(), n)
+      prec1, prec5 = utils.accuracy(logits, target, topk=(1, 5))
+      n = input.size(0)
+      objs.update(loss.item(), n)
+      top1.update(prec1.item(), n)
+      top5.update(prec5.item(), n)
 
-    if step % args.report_freq == 0:
-      logging.info('valid %03d %e %f %f', step, objs.avg, top1.avg, top5.avg)
+      if step % args.report_freq == 0:
+        logging.info('valid %03d %e %f %f', step, objs.avg, top1.avg, top5.avg)
 
   return top1.avg, objs.avg
 

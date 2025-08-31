@@ -15,6 +15,8 @@ import torch.backends.cudnn as cudnns
 from torch.autograd import Variable
 from model_search import Network
 
+from generate_architectures import get_dart_matrices
+
 import time
 from cmaes import CMA
 
@@ -54,7 +56,7 @@ parser.add_argument('--warm_start_epochs', type=int, default=15,
                     help='Warm start one-shot model before starting architecture updates.')
 args = parser.parse_args()
 
-args.save = '../search-{}-{}'.format(args.save, time.strftime("%Y%m%d-%H%M%S"))
+args.save = os.path.join("search_results1", f"search-{args.save}-{time.strftime('%Y%m%d-%H%M%S')}")
 utils.create_exp_dir(args.save, scripts_to_save=glob.glob('*.py'))
 
 log_format = '%(asctime)s %(message)s'
@@ -68,6 +70,8 @@ logging.getLogger().addHandler(fh)
 CIFAR_CLASSES = 10
 if args.set=='cifar100':
     CIFAR_CLASSES = 100
+
+
 def main():
   CUDA_VISIBLE_DEVICES = 1
 
@@ -89,6 +93,8 @@ def main():
   model = Network(args.init_channels, CIFAR_CLASSES, args.layers, criterion)
   model = model.cuda()
   logging.info("param size = %fMB", utils.count_parameters_in_MB(model))
+
+
 #   if args.resume:
 #       model.load_state_dict(torch.load(args.resume))
 #       model.show_arch_parameters()
@@ -114,8 +120,6 @@ def main():
   num_train = len(train_data)
   indices = list(range(num_train))
   split = int(np.floor(args.train_portion * num_train))
-
-#
     
   train_queue = torch.utils.data.DataLoader(
       train_data, batch_size=args.batch_size,
@@ -153,7 +157,7 @@ def main():
   for current_epochs in range(train_epochs):
         scheduler.step()
         lr = scheduler.get_lr()[0]
-        logging.info('epoch %d lr %e', current_epochs, lr)
+        logging.info('\nepoch %d lr %e', current_epochs, lr)
         model.show_arch_parameters()
         genotype = model.genotype()
         logging.info('genotype = %s', genotype)
@@ -166,15 +170,17 @@ def main():
             model.show_arch_parameters()
             genotype = model.genotype()
             logging.info('genotype = %s', genotype)
+            
         train_acc, train_obj = train(train_queue,valid_queue, model, criterion,lr, optimizer,current_epochs)
         logging.info('train_acc %f', train_acc)
         valid_acc, valid_obj = infer(infer_queue, model, criterion)
         logging.info('valid_acc %f', valid_acc)
-
         if not args.resume and epoch == pretrain_epochs -1:
             utils.save(model, os.path.join(args.save, 'weights_pretrain.pt'))
 
+        print("Saving weights...")
         utils.save(model, os.path.join(args.save, 'weights.pt'))
+        logging.info('Weights saved.')
 
   model.show_arch_parameters()
   genotype = model.genotype()
@@ -182,7 +188,7 @@ def main():
 
 
 #Compound Fitness Function
-def CFF(model,inputs,target,pop_sample,criterion,ori_pre,args):
+def CFF(model,inputs,target,pop_sample,criterion,ori_pre):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     normal = model.get_projected_weights('normal').to(device)
     reduce = model.get_projected_weights('reduce').to(device)
@@ -191,11 +197,13 @@ def CFF(model,inputs,target,pop_sample,criterion,ori_pre,args):
     normal_weights = pop_sample[0]
     reduce_weights = pop_sample[1]
     
+    eps = 1e-8
+    
     normal_weights = torch.tensor(normal_weights).to(device)
-    normal_weights /= normal_weights.norm(dim=-1,keepdim=True)
+    normal_weights /= (normal_weights.norm(dim=-1,keepdim=True) + eps)
 
     reduce_weights = torch.tensor(reduce_weights).to(device)
-    reduce_weights /= reduce_weights.norm(dim=-1,keepdim=True)
+    reduce_weights /= (reduce_weights.norm(dim=-1,keepdim=True) + eps)
     
     cossima = nn.CosineSimilarity(dim=-1)
     similar_nor =  (cossima(normal,normal_weights) + 1 ) / 2
@@ -254,11 +262,17 @@ def explore_architecture(valid_queue, model, criterion, epoch, num_samples):
         now_sample = np.zeros((2*14*7))
         sima = 1 /( epoch + 1)
         sima = sima if sima >= 0.02 else 0.02
+        n = 5   # number of architectures generated from the model
         for j in range(num_samples):
+            my_candidates = get_dart_matrices(n)   # generates n architectures from the fine-tuned model
             pop_optimizer = CMA(mean=new_weights,sigma=sima,population_size=50,seed=1)
             solutions = []
             for i in range(pop_optimizer.population_size):
-                pop_sample = pop_optimizer.ask()
+                if i < len(my_candidates):  # first n architectures from fine-tuned model
+                    pop_sample = my_candidates[i]
+                else:
+                    pop_sample = pop_optimizer.ask()
+                
                 pop_value,normal,reduce = CFF(model,x,y,pop_sample,criterion,ori_pre)
                 solutions.append((pop_sample,pop_value))
                 if i == 0 or pop_value <= all_acc:
